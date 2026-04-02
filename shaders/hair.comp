@@ -1,0 +1,298 @@
+#version 430 core
+
+layout(local_size_x = 64) in;
+
+#define NUM_CONTROL_POINTS 15
+#define SEGMENTS_PER_STRAND 8
+
+struct ControlPoint {
+    vec4 position; // xyz = pos, w = thickness
+};
+
+struct StrandData {
+    ControlPoint points[NUM_CONTROL_POINTS];
+};
+
+struct HairVertex {
+    vec4 position;
+    vec4 normal;   // xyz = normal, w = v_texcoord (0~1 along strand)
+    vec4 tangent;  // xyz = tangent along strand
+};
+
+layout(std430, binding = 0) readonly buffer StrandBuffer {
+    StrandData strands[];
+};
+
+layout(std430, binding = 1) writeonly buffer VertexBuffer {
+    HairVertex vertices[];
+};
+
+// Atomic counters for stats: [0] = rendered, [1] = culled_backface, [2] = culled_frustum
+layout(std430, binding = 2) buffer StatsBuffer {
+    uint stats[];
+};
+
+uniform vec3 cameraPos;
+uniform int numStrands;
+uniform int vertsPerStrand;
+
+// Wind parameters
+uniform float time;
+uniform vec3 windDir;       // normalized wind direction
+uniform float windStrength; // wind force magnitude
+
+// Mouse interaction parameters (ray-based)
+uniform vec3 interactRayOrigin;  // camera position
+uniform vec3 interactRayDir;     // normalized ray direction
+uniform float interactRadius;    // radius of influence around ray
+uniform float interactStrength;  // push force
+uniform int interactActive;      // 1 = active, 0 = inactive
+uniform float cylNormalAngle;    // cylinder normal tilt (0 = flat, 0.7 = round)
+uniform int enableCulling;       // 1 = enabled, 0 = disabled
+
+// Culling uniforms
+uniform vec3 cameraDir;          // normalized camera forward direction
+uniform mat4 viewProj;           // view * projection matrix for frustum culling
+
+// Animation
+uniform vec3 modelOffset;        // model translation (jump + run)
+uniform vec3 modelVelocity;      // model velocity for hair inertia
+
+// Compute closest point on ray to a given point, and the distance
+// Returns: pushDir = direction from ray to point (for pushing away)
+float pointToRayDistance(vec3 point, vec3 rayOrigin, vec3 rayDir, out vec3 pushDir) {
+    vec3 op = point - rayOrigin;
+    float t = max(dot(op, rayDir), 0.0); // project onto ray, clamp to forward
+    vec3 closestOnRay = rayOrigin + rayDir * t;
+    pushDir = point - closestOnRay;
+    return length(pushDir);
+}
+
+// Catmull-Rom spline interpolation
+vec3 catmullRom(vec3 p0, vec3 p1, vec3 p2, vec3 p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5 * ((2.0 * p1) +
+                   (-p0 + p2) * t +
+                   (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                   (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+vec3 catmullRomTangent(vec3 p0, vec3 p1, vec3 p2, vec3 p3, float t) {
+    float t2 = t * t;
+    return 0.5 * ((-p0 + p2) +
+                   (4.0 * p0 - 10.0 * p1 + 8.0 * p2 - 2.0 * p3) * t +
+                   (-3.0 * p0 + 9.0 * p1 - 9.0 * p2 + 3.0 * p3) * t2);
+}
+
+float catmullRomScalar(float v0, float v1, float v2, float v3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5 * ((2.0 * v1) +
+                   (-v0 + v2) * t +
+                   (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * t2 +
+                   (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * t3);
+}
+
+// Wind displacement for a point along the strand
+vec3 computeWind(vec3 pos, float globalT, uint strandIdx) {
+    // Per-strand phase offset for variety
+    float phase = float(strandIdx) * 0.37 + float(strandIdx % 97u) * 0.13;
+
+    // Wind effect increases toward tips (cubic falloff)
+    float tipFactor = globalT * globalT * globalT;
+
+    // Primary wind wave
+    float wave1 = sin(time * 2.3 + phase + pos.x * 3.0) * 0.6;
+    float wave2 = sin(time * 1.7 + phase * 1.3 + pos.z * 2.5) * 0.4;
+    float wave3 = cos(time * 3.1 + phase * 0.7 + pos.y * 2.0) * 0.2;
+
+    // Turbulence: high-frequency noise
+    float turb = sin(time * 5.0 + phase * 2.1 + pos.x * 8.0 + pos.z * 6.0) * 0.15;
+
+    vec3 windDisp = windDir * windStrength * tipFactor * (wave1 + wave2);
+
+    // Add perpendicular sway
+    vec3 perpWind = cross(windDir, vec3(0.0, 1.0, 0.0));
+    if (length(perpWind) < 0.01) perpWind = cross(windDir, vec3(1.0, 0.0, 0.0));
+    perpWind = normalize(perpWind);
+
+    windDisp += perpWind * windStrength * tipFactor * (wave3 + turb) * 0.5;
+
+    // Slight vertical bob
+    windDisp.y += windStrength * tipFactor * turb * 0.3;
+
+    return windDisp;
+}
+
+void writeDegenerate(uint baseVertIdx, int totalVerts) {
+    // Write zero-area vertices for culled strands
+    for (int i = 0; i < totalVerts; ++i) {
+        uint vi = baseVertIdx + uint(i);
+        vertices[vi].position = vec4(0.0);
+        vertices[vi].normal = vec4(0.0);
+        vertices[vi].tangent = vec4(0.0);
+    }
+}
+
+void main() {
+    uint strandIdx = gl_GlobalInvocationID.x;
+    if (strandIdx >= uint(numStrands)) return;
+
+    StrandData strand = strands[strandIdx];
+
+    int splineSections_pre = NUM_CONTROL_POINTS - 3;
+    int totalSegments_pre = splineSections_pre * SEGMENTS_PER_STRAND;
+    uint baseVertIdx = strandIdx * uint(vertsPerStrand);
+
+    // === CULLING ===
+    // Use strand root (control point[1]) for culling decisions
+    vec3 rootPosLocal = strand.points[1].position.xyz;
+    vec3 rootDir = normalize(rootPosLocal); // outward direction from model center
+    vec3 rootPos = rootPosLocal + modelOffset; // world position for frustum culling
+
+    // 1. Back-face culling: skip strands on the back hemisphere relative to camera
+    if (enableCulling == 1) {
+        vec3 camDirFromModel = normalize(cameraPos - modelOffset);
+        float facingCamera = dot(rootDir, camDirFromModel);
+        if (facingCamera < -0.15) {
+            writeDegenerate(baseVertIdx, (totalSegments_pre + 1) * 2);
+            atomicAdd(stats[1], 1u);
+            return;
+        }
+
+        vec4 clipPos = viewProj * vec4(rootPos, 1.0);
+        float margin = 1.5;
+        if (clipPos.w > 0.0) {
+            vec3 ndc = clipPos.xyz / clipPos.w;
+            if (ndc.x < -margin || ndc.x > margin || ndc.y < -margin || ndc.y > margin) {
+                writeDegenerate(baseVertIdx, (totalSegments_pre + 1) * 2);
+                atomicAdd(stats[2], 1u);
+                return;
+            }
+        }
+    }
+
+    atomicAdd(stats[0], 1u);
+
+    // Per-strand color randomness seed (0~1)
+    float colorSeed = fract(sin(float(strandIdx) * 127.1 + 311.7) * 43758.5453);
+
+    // (splineSections, totalSegments, baseVertIdx already computed above for culling)
+    int splineSections = splineSections_pre;
+    int totalSegments = totalSegments_pre;
+
+    // Pre-compute per-strand interaction: use root position (control point[1])
+    // so the entire strand gets a consistent push direction
+    vec3 strandPushDir = vec3(0.0);
+    float strandPushAmount = 0.0;
+    if (interactActive == 1) {
+        vec3 rootPos = strand.points[1].position.xyz;
+        vec3 midPos  = strand.points[NUM_CONTROL_POINTS / 2].position.xyz;
+        // Use a point between root and mid for better interaction feel
+        vec3 samplePos = mix(rootPos, midPos, 0.3);
+
+        vec3 rawDir;
+        float dist = pointToRayDistance(samplePos, interactRayOrigin, interactRayDir, rawDir);
+        if (dist < interactRadius && dist > 0.001) {
+            float falloff = 1.0 - (dist / interactRadius);
+            falloff = falloff * falloff; // quadratic smooth edge
+            strandPushDir = normalize(rawDir);
+            strandPushAmount = interactStrength * falloff;
+        }
+    }
+
+    // Evaluate root position (seg=0) once for length-preserving interaction
+    vec3 rootSplinePos;
+    {
+        vec3 rp0 = strand.points[0].position.xyz;
+        vec3 rp1 = strand.points[1].position.xyz;
+        vec3 rp2 = strand.points[2].position.xyz;
+        vec3 rp3 = strand.points[3].position.xyz;
+        rootSplinePos = catmullRom(rp0, rp1, rp2, rp3, 0.0);
+        rootSplinePos += computeWind(rootSplinePos, 0.0, strandIdx);
+        rootSplinePos += modelOffset;
+    }
+
+    for (int seg = 0; seg <= totalSegments; ++seg) {
+        float globalT = float(seg) / float(totalSegments);
+
+        float sectionF = globalT * float(splineSections);
+        int section = min(int(sectionF), splineSections - 1);
+        float localT = sectionF - float(section);
+
+        int idx = section;
+        vec3 p0 = strand.points[idx].position.xyz;
+        vec3 p1 = strand.points[idx + 1].position.xyz;
+        vec3 p2 = strand.points[idx + 2].position.xyz;
+        vec3 p3 = strand.points[idx + 3].position.xyz;
+
+        float th0 = strand.points[idx].position.w;
+        float th1 = strand.points[idx + 1].position.w;
+        float th2 = strand.points[idx + 2].position.w;
+        float th3 = strand.points[idx + 3].position.w;
+
+        vec3 pos = catmullRom(p0, p1, p2, p3, localT);
+        vec3 tangent = normalize(catmullRomTangent(p0, p1, p2, p3, localT));
+        float thickness = catmullRomScalar(th0, th1, th2, th3, localT);
+
+        // Apply wind displacement
+        pos += computeWind(pos, globalT, strandIdx);
+
+        // Animation: translate all vertices, then add inertia (tips lag behind)
+        pos += modelOffset;
+        float inertiaT = globalT * globalT; // quadratic: tips affected more
+        pos -= modelVelocity * inertiaT * 0.15;
+
+        // Mouse interaction: root stays fixed, deflect strand preserving length
+        if (strandPushAmount > 0.0 && globalT > 0.0) {
+            vec3 offset = pos - rootSplinePos;
+            float originalDist = length(offset);
+            if (originalDist > 0.001) {
+                // Push displacement grows quadratically toward tip
+                float deflection = globalT * globalT;
+                vec3 pushed = pos + strandPushDir * strandPushAmount * deflection;
+                // Re-normalize to preserve original distance from root
+                vec3 pushedOffset = pushed - rootSplinePos;
+                pos = rootSplinePos + normalize(pushedOffset) * originalDist;
+            }
+        }
+
+        // Billboard facing camera (robust against degenerate cases)
+        vec3 viewDir = normalize(cameraPos - pos);
+        vec3 crossTV = cross(tangent, viewDir);
+        float crossLen = length(crossTV);
+
+        vec3 right, normal;
+        if (crossLen > 0.01) {
+            right = crossTV / crossLen; // normalize
+            normal = cross(right, tangent);
+        } else {
+            // Tangent nearly parallel to view - pick stable fallback axes
+            vec3 fallback = (abs(tangent.y) < 0.9) ? vec3(0, 1, 0) : vec3(1, 0, 0);
+            right = normalize(cross(tangent, fallback));
+            normal = cross(right, tangent);
+        }
+
+        vec3 posLeft  = pos - right * thickness;
+        vec3 posRight = pos + right * thickness;
+
+        float vCoord = globalT;
+        uint vi = baseVertIdx + uint(seg) * 2u;
+
+        // Cylinder normal simulation:
+        // Tilt left/right normals away from face normal to mimic round cross-section.
+        // This creates a light gradient across the strip width (bright center, dark edges)
+        // instead of uniform flat shading.
+        vec3 normalLeft  = normalize(normal - right * cylNormalAngle);
+        vec3 normalRight = normalize(normal + right * cylNormalAngle);
+
+        vertices[vi].position = vec4(posLeft, 1.0);
+        vertices[vi].normal   = vec4(normalLeft, vCoord);
+        vertices[vi].tangent  = vec4(tangent, colorSeed);
+
+        vertices[vi + 1u].position = vec4(posRight, 1.0);
+        vertices[vi + 1u].normal   = vec4(normalRight, vCoord);
+        vertices[vi + 1u].tangent  = vec4(tangent, colorSeed);
+    }
+}
