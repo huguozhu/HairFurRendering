@@ -56,6 +56,12 @@ uniform float emissionStrength;  // emission intensity
 uniform vec3 emissionColor;      // emission color
 uniform float emissionOpacity;   // emission opacity (replaces ramp, based on VCoord)
 
+// --- Rim Light ---
+uniform float rimLightStrength;
+
+// --- Ambient Occlusion ---
+uniform float aoMin;   // minimum AO at root (darker = more occlusion)
+
 // --- Render ---
 uniform int alphaPass;
 
@@ -118,7 +124,7 @@ vec3 computeHairColor(float strandSeed) {
 
 // Apply root-to-tip color gradient: roots darker, tips lighter/warmer
 vec3 applyStrandGradient(vec3 baseColor, float vCoord) {
-    vec3 rootColor = baseColor * 0.7;                        // darken roots
+    vec3 rootColor = baseColor * 0.35;                       // deep dark roots
     vec3 tipColor  = baseColor + vec3(0.06, 0.04, 0.02);    // lighten & warm tips
     return mix(rootColor, tipColor, smoothstep(0.0, 0.8, vCoord));
 }
@@ -141,7 +147,7 @@ float fresnelDielectric(float cosTheta, float eta) {
 float anisotropicSpec(vec3 T, vec3 H, float roughness) {
     float TdotH = dot(T, H);
     float sinTH = sqrt(max(0.0, 1.0 - TdotH * TdotH));
-    float exponent = 2.0 / max(roughness * roughness, 0.001);
+    float exponent = min(2.0 / max(roughness * roughness, 0.001), 40.0); // cap for softer, wider highlights
     return pow(sinTH, exponent);
 }
 
@@ -167,8 +173,10 @@ void main()
     vec3 hairColor = computeHairColor(ColorSeed);
     hairColor = applyStrandGradient(hairColor, VCoord);
 
-    // Per-strand tangent shift variation
-    float strandShift = (hash1(ColorSeed * 777.0) - 0.5) * 0.08;
+    // Per-strand tangent shift variation (large range so neighbors have different highlight positions)
+    float strandShift = (hash1(ColorSeed * 777.0) - 0.5) * 0.25;
+    // Per-strand brightness variation: some strands naturally brighter/darker
+    float strandBrightness = 0.75 + hash1(ColorSeed * 331.0) * 0.5; // 0.75~1.25
 
     // ======== Diffuse (Kajiya-Kay) ========
     float kajiyaDiffuse = sqrt(max(0.0, 1.0 - dot(L, T) * dot(L, T)));
@@ -181,7 +189,8 @@ void main()
     vec3 T1 = shiftTangent(T, N, specularShift + strandShift);
     float spec1 = anisotropicSpec(T1, H, specularRoughness);
     float F1 = fresnelDielectric(max(dot(V, H), 0.0), specularIOR);
-    vec3 primarySpec = lobeSpecularTint * spec1 * F1;
+    vec3 specTint = mix(hairColor, lobeSpecularTint, 0.4); // 60% hair color + 40% tint
+    vec3 primarySpec = specTint * spec1 * F1 * 1.8;
 
     // ======== Secondary Specular (TRT lobe) ========
     float secondaryShift = -specularShift * 0.5 + strandShift;
@@ -214,14 +223,13 @@ void main()
     multiScatter += hairColor * lightColor * 0.12 * backlit * scatterDepth;
     multiScatter += hairColor * lightColor * 0.08 * wrapDiffuse;
 
-    // ======== Rim Light ========
-    float rimFactor = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    float rimLit = max(dot(L, -V), 0.0) * 0.5 + 0.5;
-    vec3 rimColor = hairColor * lightColor * rimFactor * rimLit * 0.25;
+    // ======== Rim Light (Fresnel-based, wider and softer) ========
+    float rimFresnel = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+    vec3 rimColor = hairColor * lightColor * rimFresnel * rimLightStrength;
 
     // ======== Ambient Occlusion (strand-based) ========
     // Root is deeply occluded, tip is exposed
-    float ao = mix(0.35, 1.0, smoothstep(0.0, 0.5, VCoord));
+    float ao = mix(aoMin, 1.0, smoothstep(0.0, 0.5, VCoord));
 
     // ======== Emission ========
     // Emission: uniform along strand
@@ -232,11 +240,13 @@ void main()
     vec3 skyColor    = vec3(0.12, 0.15, 0.22);
     vec3 groundColor = vec3(0.06, 0.05, 0.04);
     float hemiBlend  = N.y * 0.5 + 0.5; // 0=down, 1=up
-    vec3 ambient = mix(groundColor, skyColor, hemiBlend) * hairColor * 1.5;
-    vec3 diffuse = finalDiffuse * hairColor * lightColor;
-    vec3 specular = (primarySpec + secondarySpec) * lightColor;
+    vec3 ambient = mix(groundColor, skyColor, hemiBlend) * hairColor * 0.6;
+    // Fill light: subtle blue tint, stronger toward tips (exposed)
+    vec3 fillLight = hairColor * vec3(0.08, 0.08, 0.15) * (0.3 + 0.7 * VCoord);
+    vec3 diffuse = finalDiffuse * hairColor * lightColor * strandBrightness;
+    vec3 specular = (primarySpec + secondarySpec) * lightColor * strandBrightness;
 
-    vec3 result = (ambient + diffuse + specular + transColor + multiScatter + rimColor) * ao + emit;
+    vec3 result = (ambient * ao + fillLight + diffuse + specular + transColor + multiScatter + rimColor) * ao + emit;
 
     // ACES tone mapping
     result = result * (2.51 * result + 0.03) / (result * (2.43 * result + 0.59) + 0.14);

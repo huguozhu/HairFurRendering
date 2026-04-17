@@ -42,11 +42,15 @@ bool interactActive = false;
 struct HairParams {
     int numStrands = 36000;
     float hairLength = 2.0f;
-    float longLengthMul = 0.25f;
-    float shortLengthMul = 0.125f;
+    float longLengthMul = 0.35f;
+    float shortLengthMul = 0.08f;
     float thickness = 0.028f;
     float gravity = 0.6f;
+    float weight = 1.0f;
     float dirJitterScale = 3.0f;
+    float frizzStrength = 0.02f;
+    float frizzFrequency = 3.0f;
+    float wanderStrength = 0.1f;
     bool needRegenerate = false;
 } hairParams;
 
@@ -78,7 +82,7 @@ struct SpecularParams {
     float shift = -0.12f;
     float lobe1Tint[3] = {1.0f, 1.0f, 1.0f};    // primary: white
     float lobe2Tint[3] = {0.8f, 0.85f, 1.0f};    // secondary: slightly blue
-    float diffuseWeight = 0.5f;
+    float diffuseWeight = 0.3f;
 } specularParams;
 
 struct TransmissionParams {
@@ -94,7 +98,7 @@ struct EmissionParams {
 
 struct WindParams {
     float windDir[3] = {1.0f, 0.2f, 0.5f};
-    float windStrength = 0.15f;
+    float windStrength = 0.1f;
 } windParams;
 
 struct RenderParams {
@@ -103,6 +107,10 @@ struct RenderParams {
     bool showSkybox = true;
     bool enableCulling = true;
     bool enableA2C = true;
+    float rimLightStrength = 0.25f;
+    float aoMin = 0.15f;
+    bool rotateLight = true;
+    float lightSpeed = 0.5f;
 } renderParams;
 
 struct JumpState {
@@ -303,11 +311,13 @@ int main() {
         hairGenLong = HairGenerator();
         hairGenLong.generate(SPHERE_RADIUS, hairParams.numStrands,
                              hairParams.hairLength * hairParams.longLengthMul, 42,
-                             hairParams.thickness, hairParams.gravity, hairParams.dirJitterScale);
+                             hairParams.thickness, hairParams.gravity, hairParams.dirJitterScale,
+                             hairParams.weight, hairParams.wanderStrength);
         hairGenShort = HairGenerator();
         hairGenShort.generate(SPHERE_RADIUS, hairParams.numStrands,
                               hairParams.hairLength * hairParams.shortLengthMul, 12345,
-                              hairParams.thickness, hairParams.gravity, hairParams.dirJitterScale);
+                              hairParams.thickness, hairParams.gravity, hairParams.dirJitterScale,
+                              hairParams.weight, hairParams.wanderStrength);
     };
     regenerateHair();
 
@@ -401,7 +411,13 @@ int main() {
             changed |= ImGui::SliderFloat("Short Mul", &hairParams.shortLengthMul, 0.02f, 0.5f);
             changed |= ImGui::SliderFloat("Thickness", &hairParams.thickness, 0.001f, 0.03f, "%.4f");
             changed |= ImGui::SliderFloat("Gravity", &hairParams.gravity, 0.0f, 2.0f);
+            changed |= ImGui::SliderFloat("Weight", &hairParams.weight, 0.0f, 3.0f);
             changed |= ImGui::SliderFloat("Dir Jitter", &hairParams.dirJitterScale, 0.0f, 10.0f);
+            if (changed) hairParams.needRegenerate = true;
+            ImGui::SliderFloat("Frizz", &hairParams.frizzStrength, 0.0f, 0.15f, "%.3f");
+            ImGui::SliderFloat("Frizz Freq", &hairParams.frizzFrequency, 1.0f, 15.0f);
+            changed = false;
+            changed |= ImGui::SliderFloat("Wander", &hairParams.wanderStrength, 0.0f, 0.15f, "%.3f");
             if (changed) hairParams.needRegenerate = true;
             if (ImGui::Button("Regenerate")) hairParams.needRegenerate = true;
         }
@@ -464,6 +480,9 @@ int main() {
         if (ImGui::CollapsingHeader("Light & Wind")) {
             ImGui::SliderFloat3("Light Pos", specularParams.lightPos, -10.0f, 10.0f);
             ImGui::ColorEdit3("Light Color", specularParams.lightColor);
+            ImGui::Checkbox("Rotate Light", &renderParams.rotateLight);
+            if (renderParams.rotateLight)
+                ImGui::SliderFloat("Light Speed", &renderParams.lightSpeed, 0.1f, 3.0f);
             ImGui::SliderFloat3("Wind Dir", windParams.windDir, -1.0f, 1.0f);
             ImGui::SliderFloat("Wind Strength", &windParams.windStrength, 0.0f, 1.0f);
         }
@@ -509,6 +528,8 @@ int main() {
             ImGui::Checkbox("Skybox", &renderParams.showSkybox);
             ImGui::Checkbox("GPU Culling", &renderParams.enableCulling);
             ImGui::Checkbox("Alpha-to-Coverage", &renderParams.enableA2C);
+            ImGui::SliderFloat("Rim Light", &renderParams.rimLightStrength, 0.0f, 2.0f);
+            ImGui::SliderFloat("AO Min (Root)", &renderParams.aoMin, 0.0f, 0.5f);
             ImGui::SliderFloat("Camera Dist", &cameraDistance, 1.5f, 10.0f);
         }
 
@@ -604,6 +625,8 @@ int main() {
             hairCompute.setInt("enableCulling", renderParams.enableCulling ? 1 : 0);
             hairCompute.setVec3("modelOffset", modelOffset);
             hairCompute.setVec3("modelVelocity", smoothedVelocity);
+            hairCompute.setFloat("frizzStrength", hairParams.frizzStrength);
+            hairCompute.setFloat("frizzFrequency", hairParams.frizzFrequency);
             gen.bindForCompute();
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, statsSSBO);
             unsigned int wg = (gen.numStrands + 63) / 64;
@@ -613,6 +636,16 @@ int main() {
         dispatchHair(hairGenLong);
         dispatchHair(hairGenShort);
 
+        // Compute animated light position
+        glm::vec3 lightPosBase(specularParams.lightPos[0], specularParams.lightPos[1], specularParams.lightPos[2]);
+        if (renderParams.rotateLight) {
+            float angle = (float)glfwGetTime() * renderParams.lightSpeed;
+            float cosA = cosf(angle), sinA = sinf(angle);
+            float lx = lightPosBase.x * cosA - lightPosBase.z * sinA;
+            float lz = lightPosBase.x * sinA + lightPosBase.z * cosA;
+            lightPosBase = glm::vec3(lx, lightPosBase.y, lz);
+        }
+
         // Base mesh
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
@@ -620,7 +653,7 @@ int main() {
         baseShader.setMat4("model", modelMatrix);
         baseShader.setMat4("view", view);
         baseShader.setMat4("projection", projection);
-        baseShader.setVec3("lightPos", glm::vec3(specularParams.lightPos[0], specularParams.lightPos[1], specularParams.lightPos[2]));
+        baseShader.setVec3("lightPos", lightPosBase);
         baseShader.setVec3("viewPos", cameraPos);
         baseShader.setVec3("baseColor", glm::vec3(colorParams.bodyColor[0], colorParams.bodyColor[1], colorParams.bodyColor[2]));
         baseShader.setVec3("modelOffset", modelOffset);
@@ -641,7 +674,7 @@ int main() {
         hairShader.setVec3("viewPos", cameraPos);
 
         // Light
-        hairShader.setVec3("lightPos", glm::vec3(specularParams.lightPos[0], specularParams.lightPos[1], specularParams.lightPos[2]));
+        hairShader.setVec3("lightPos", lightPosBase);
         hairShader.setVec3("lightColor", glm::vec3(specularParams.lightColor[0], specularParams.lightColor[1], specularParams.lightColor[2]));
 
         // Melanin
@@ -678,6 +711,10 @@ int main() {
         hairShader.setFloat("emissionStrength", emissionParams.strength);
         hairShader.setVec3("emissionColor", glm::vec3(emissionParams.color[0], emissionParams.color[1], emissionParams.color[2]));
         hairShader.setFloat("emissionOpacity", emissionParams.opacity);
+
+        // Rim Light & AO
+        hairShader.setFloat("rimLightStrength", renderParams.rimLightStrength);
+        hairShader.setFloat("aoMin", renderParams.aoMin);
 
         auto drawHairLayer = [&](HairGenerator& gen) { gen.draw(); };
 

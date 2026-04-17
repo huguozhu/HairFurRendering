@@ -32,7 +32,8 @@ public:
     int vertsPerStrand = 0;      // total vertices per strand after tessellation
 
     void generate(float sphereRadius, int strandCount, float hairLength, unsigned int seed = 42,
-                  float thickness = 0.008f, float gravity = 0.6f, float dirJitterScale = 3.0f) {
+                  float thickness = 0.008f, float gravity = 0.6f, float dirJitterScale = 3.0f,
+                  float weight = 1.0f, float wanderStrength = 0.03f) {
         numStrands = strandCount;
         // Each pair of adjacent control points yields segmentsPerStrand sub-segments
         // Total segments = (NUM_CONTROL_POINTS - 3) * segmentsPerStrand (Catmull-Rom needs 4 points per segment)
@@ -84,13 +85,29 @@ public:
 
             if (attempts >= 100) continue; // safety: skip if stuck
 
-            // Random initial direction offset
-            glm::vec3 dirJitter(distRootOffset(rng) * dirJitterScale,
-                                distRootOffset(rng) * dirJitterScale,
-                                distRootOffset(rng) * dirJitterScale);
-            glm::vec3 growDir = glm::normalize(normal + dirJitter);
+            // Region: h01 = 0(bottom) ~ 1(top), smooth S-curve
+            float h01 = glm::clamp(rootPos.y / headScale.y * 0.5f + 0.5f, 0.0f, 1.0f);
+            float hSmooth = glm::smoothstep(0.0f, 1.0f, h01);
 
-            float strandLength = hairLength * distLength(rng);
+            // Region-based direction jitter: top more spread, bottom tight
+            float regionJitter = glm::mix(0.3f, 1.6f, hSmooth);
+            glm::vec3 dirJitter(distRootOffset(rng) * dirJitterScale * regionJitter,
+                                distRootOffset(rng) * dirJitterScale * regionJitter,
+                                distRootOffset(rng) * dirJitterScale * regionJitter);
+            // Top: upward bias for crown effect
+            float upBias = glm::mix(-0.1f, 0.6f, hSmooth);
+            glm::vec3 growDir = glm::normalize(normal + dirJitter + glm::vec3(0.0f, upBias, 0.0f));
+
+            // Region-based length: bottom very short, top long
+            float regionLengthMul = glm::mix(0.08f, 1.4f, hSmooth);
+            float strandLength = hairLength * distLength(rng) * regionLengthMul;
+
+            // Gravity with weight: longer strands are heavier, droop more
+            float regionGravity = gravity * glm::mix(0.8f, 0.2f, hSmooth);
+            // Per-strand weight: random 0.6~1.4 × global weight × length-proportional
+            float strandWeight = weight * (0.6f + distLength(rng) * 0.8f) * regionLengthMul;
+            regionGravity *= strandWeight;
+
             float thicknessFactor = distThickness(rng);
             float colorSeed = distColorRand(rng); // per-strand color randomness
 
@@ -104,18 +121,37 @@ public:
             float curlAmp  = 0.005f + distLength(rng) * 0.015f; // subtle curl amplitude
             float curlPhase = distAngle(rng);                    // random phase offset
 
+            // Per-strand random wander: causes strands to cross each other
+            // Each strand gets a unique wander "seed" that drives irregular lateral drift
+            float wanderSeedT = distAngle(rng);  // random seed for tangent wander
+            float wanderSeedB = distAngle(rng);  // random seed for bitangent wander
+            float wanderAmp = wanderStrength + distLength(rng) * wanderStrength; // per-strand variation
+
             // Generate control points along the strand
             for (int j = 0; j < NUM_CONTROL_POINTS; ++j) {
                 float t = (float)j / (float)(NUM_CONTROL_POINTS - 1);
 
                 // Base position along grow direction with gravity
                 glm::vec3 pos = rootPos + growDir * (t * strandLength);
-                pos.y -= gravity * strandLength * t * t;
+                pos.y -= regionGravity * strandLength * t * t;
 
                 // Curl: sinusoidal lateral displacement, grows toward tip
                 float curlAmount = t * t * curlAmp * strandLength;
                 pos += tangent  * std::sin(t * curlFreq * glm::pi<float>() + curlPhase) * curlAmount;
                 pos += bitangent * std::cos(t * curlFreq * glm::pi<float>() + curlPhase) * curlAmount * 0.5f;
+
+                // Random wander: irregular lateral drift that causes strand crossing
+                // Multiple frequencies summed (like mini-FBM) for natural irregularity
+                float wt = t * strandLength;
+                float wanderT = std::sin(wt * 2.1f + wanderSeedT) * 0.5f
+                              + std::sin(wt * 5.3f + wanderSeedT * 1.7f) * 0.3f
+                              + std::sin(wt * 11.7f + wanderSeedT * 2.3f) * 0.2f;
+                float wanderB = std::cos(wt * 1.7f + wanderSeedB) * 0.5f
+                              + std::cos(wt * 4.9f + wanderSeedB * 1.3f) * 0.3f
+                              + std::cos(wt * 9.3f + wanderSeedB * 2.7f) * 0.2f;
+                float wanderGrow = t * t; // grows toward tip
+                pos += tangent   * wanderT * wanderAmp * wanderGrow * strandLength;
+                pos += bitangent * wanderB * wanderAmp * wanderGrow * strandLength;
 
                 // Non-linear thickness: exponential taper toward tip
                 float thick = thickness * thicknessFactor * std::pow(1.0f - t, 1.5f);

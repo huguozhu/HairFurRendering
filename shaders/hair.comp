@@ -58,6 +58,10 @@ uniform mat4 viewProj;           // view * projection matrix for frustum culling
 uniform vec3 modelOffset;        // model translation (jump + run)
 uniform vec3 modelVelocity;      // model velocity for hair inertia
 
+// Frizz
+uniform float frizzStrength;     // frizz displacement magnitude
+uniform float frizzFrequency;    // noise frequency along strand
+
 // Compute closest point on ray to a given point, and the distance
 // Returns: pushDir = direction from ray to point (for pushing away)
 float pointToRayDistance(vec3 point, vec3 rayOrigin, vec3 rayDir, out vec3 pushDir) {
@@ -238,6 +242,17 @@ void main() {
 
         // Apply wind displacement
         pos += computeWind(pos, globalT, strandIdx);
+
+        // Frizz: high-frequency per-strand noise for stray hair look
+        if (frizzStrength > 0.0) {
+            float seed = float(strandIdx) * 127.1 + 311.7;
+            float freq = frizzFrequency;
+            float t2 = globalT * globalT * globalT * globalT; // only near tips
+            float nx = sin(seed * 1.17 + globalT * freq * 13.7) * cos(seed * 0.73 + globalT * freq * 7.3);
+            float ny = sin(seed * 2.31 + globalT * freq * 11.3) * cos(seed * 1.51 + globalT * freq * 5.7);
+            float nz = cos(seed * 0.89 + globalT * freq * 9.1) * sin(seed * 1.93 + globalT * freq * 6.1);
+            pos += vec3(nx, ny, nz) * frizzStrength * t2;
+        }
 
         // Animation: translate all vertices, then add inertia (tips lag behind)
         pos += modelOffset;
